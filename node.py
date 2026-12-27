@@ -11,6 +11,7 @@ from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                                             # "node-a"
 PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}        # {"node-b": "node-b:8000", ...}
+RUN_ID = uuid.uuid4().hex      # new after every restart, because packet numbers start from 1 again
 SEND_TIMEOUT = 1        # a cut connection hangs, so give up quickly and try again
 RETRY_DELAY = 0.2
 BATCH = 200
@@ -42,7 +43,7 @@ class Channel:
                     self.wake.wait()
                 batch = [self.queue[i] for i in range(min(BATCH, len(self.queue)))]
             try:
-                data = json.dumps({"from": NODE_ID, "packets": batch}).encode()
+                data = json.dumps({"from": NODE_ID, "run": RUN_ID, "packets": batch}).encode()
                 with urllib.request.urlopen(urllib.request.Request(self.url, data), timeout=SEND_TIMEOUT) as r:
                     r.read()
             except Exception:           # timeout, refused, broken answer: the batch is still in the queue
@@ -55,6 +56,7 @@ class Channel:
 
 channels = {peer: Channel(address) for peer, address in PEERS.items()}
 last_seq = {peer: 0 for peer in PEERS}      # number of the last packet processed from each peer
+last_run = {}                               # peer -> its RUN_ID when we last heard from it
 
 
 def broadcast(packet):
@@ -62,8 +64,11 @@ def broadcast(packet):
         channel.send(packet)
 
 
-def receive(sender, packets):
+def receive(sender, run, packets):
     with lock:
+        if last_run.get(sender) != run:     # the peer has restarted and counts from 1 again
+            last_run[sender] = run
+            last_seq[sender] = 0
         for p in packets:
             if p["seq"] <= last_seq[sender]:
                 continue                    # duplicate: our confirmation was lost and the peer sent it again
@@ -231,7 +236,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.body()
         if self.path == "/internal":
-            receive(body["from"], body["packets"])
+            receive(body["from"], body["run"], body["packets"])
             return self.reply(200, {})
         if self.path == "/say":
             return self.reply(200, say(body["text"]))
