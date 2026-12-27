@@ -1,6 +1,6 @@
 # Notes
 
-Team: Arsen Kairbekov
+Team: Arsen Kairbekov, Ulpan Omirbekkyzy
 
 **How to run my image:**
 
