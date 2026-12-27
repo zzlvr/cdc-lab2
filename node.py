@@ -4,12 +4,14 @@ import os
 import threading
 import time
 import urllib.request
+import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                                             # "node-a"
 PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}        # {"node-b": "node-b:8000", ...}
+RUN_ID = uuid.uuid4().hex      # new after every restart, because packet numbers start from 1 again
 SEND_TIMEOUT = 1        # a cut connection hangs, so give up quickly and try again
 RETRY_DELAY = 0.2
 BATCH = 200
@@ -41,7 +43,7 @@ class Channel:
                     self.wake.wait()
                 batch = [self.queue[i] for i in range(min(BATCH, len(self.queue)))]
             try:
-                data = json.dumps({"from": NODE_ID, "packets": batch}).encode()
+                data = json.dumps({"from": NODE_ID, "run": RUN_ID, "packets": batch}).encode()
                 with urllib.request.urlopen(urllib.request.Request(self.url, data), timeout=SEND_TIMEOUT) as r:
                     r.read()
             except Exception:           # timeout, refused, broken answer: the batch is still in the queue
@@ -54,6 +56,7 @@ class Channel:
 
 channels = {peer: Channel(address) for peer, address in PEERS.items()}
 last_seq = {peer: 0 for peer in PEERS}      # number of the last packet processed from each peer
+last_run = {}                               # peer -> its RUN_ID when we last heard from it
 
 
 def broadcast(packet):
@@ -61,8 +64,11 @@ def broadcast(packet):
         channel.send(packet)
 
 
-def receive(sender, packets):
+def receive(sender, run, packets):
     with lock:
+        if last_run.get(sender) != run:     # the peer has restarted and counts from 1 again
+            last_run[sender] = run
+            last_seq[sender] = 0
         for p in packets:
             if p["seq"] <= last_seq[sender]:
                 continue                    # duplicate: our confirmation was lost and the peer sent it again
@@ -146,9 +152,50 @@ def on_kv(sender, packet):
     add_version(packet["key"], packet["version"])
 
 
+# ---------- Part 6: bank and Chandy-Lamport snapshot ----------
+
+balance = 1000
+snapshots = {}      # id -> {"balance": ..., "in_flight": {peer: [amounts]}, "open": peers whose marker has not come}
+
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        balance -= amount
+        channels[to].send({"type": "money", "amount": amount})
+
+
+def on_money(sender, packet):
+    global balance
+    balance += packet["amount"]
+    for snapshot in snapshots.values():
+        if sender in snapshot["open"]:      # sent before the sender's marker, arrived after we recorded our balance
+            snapshot["in_flight"][sender].append(packet["amount"])
+
+
+def record(snapshot_id):
+    """Record the own balance and send a marker to everyone, in one atomic step."""
+    with lock:
+        snapshots[snapshot_id] = {"balance": balance, "in_flight": {p: [] for p in PEERS}, "open": set(PEERS)}
+        broadcast({"type": "marker", "id": snapshot_id})
+
+
+def on_marker(sender, packet):
+    if packet["id"] not in snapshots:
+        record(packet["id"])
+    snapshots[packet["id"]]["open"].discard(sender)     # everything sent before the marker has arrived
+
+
+def snapshot_result(snapshot_id):
+    with lock:
+        s = snapshots.get(snapshot_id)
+        return s and {"done": not s["open"], "balance": s["balance"],
+                      "in_flight": {peer: list(amounts) for peer, amounts in s["in_flight"].items()}}
+
+
 # ---------- HTTP ----------
 
-HANDLERS = {"chat": on_chat, "kv": on_kv}
+HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -179,15 +226,30 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = list(store.get(self.key(), []))
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            result = snapshot_result(self.path.removeprefix("/snapshot/"))
+            return self.reply(200, result) if result else self.reply(404, {"error": "unknown snapshot"})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         body = self.body()
         if self.path == "/internal":
-            receive(body["from"], body["packets"])
+            receive(body["from"], body["run"], body["packets"])
             return self.reply(200, {})
         if self.path == "/say":
             return self.reply(200, say(body["text"]))
+        if self.path == "/transfer":
+            to, amount = body.get("to"), body.get("amount")
+            if to not in PEERS or type(amount) is not int or amount <= 0:
+                return self.reply(400, {"error": "need another node and a positive amount"})
+            transfer(to, amount)
+            return self.reply(200, {})
+        if self.path == "/snapshot":
+            snapshot_id = uuid.uuid4().hex
+            record(snapshot_id)
+            return self.reply(200, {"id": snapshot_id})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
