@@ -6,6 +6,7 @@ import time
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                                             # "node-a"
 PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}        # {"node-b": "node-b:8000", ...}
@@ -114,9 +115,40 @@ def deliver(message):
     show(message)
 
 
+# ---------- Part 4: replicated store ----------
+
+store = {}          # key -> versions that are not older than another one: [{"value": ..., "vc": {...}}]
+writes = {}         # key -> last counter this node used for the key
+
+
+def covers(x, y):
+    """True if clock x is equal to y or after it."""
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def add_version(key, version):
+    versions = store.setdefault(key, [])
+    if any(covers(v["vc"], version["vc"]) for v in versions):
+        return                              # we already have this version or a newer one
+    versions[:] = [v for v in versions if not covers(version["vc"], v["vc"])] + [version]
+
+
+def put(key, value, context):
+    with lock:
+        writes[key] = max(writes.get(key, 0), context.get(NODE_ID, 0)) + 1
+        version = {"value": value, "vc": {**context, NODE_ID: writes[key]}}
+        add_version(key, version)
+        broadcast({"type": "kv", "key": key, "version": version})
+        return version
+
+
+def on_kv(sender, packet):
+    add_version(packet["key"], packet["version"])
+
+
 # ---------- HTTP ----------
 
-HANDLERS = {"chat": on_chat}
+HANDLERS = {"chat": on_chat, "kv": on_kv}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -133,6 +165,9 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
+    def key(self):
+        return unquote(self.path.removeprefix("/kv/"))
+
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
@@ -140,6 +175,10 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = list(store.get(self.key(), []))
+            return self.reply(200, {"versions": versions})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -152,6 +191,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
+        body = self.body()
+        if self.path.startswith("/kv/"):
+            return self.reply(200, put(self.key(), body["value"], body.get("context") or {}))
         self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
